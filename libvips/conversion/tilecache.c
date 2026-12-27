@@ -110,6 +110,17 @@ typedef struct _VipsTile {
 	 */
 	int ref_count;
 
+	/* Our link in the recycle queue, and whether it is there. Keeping the
+	 * link in the tile means we never need to search for it.
+	 */
+	GList link;
+	gboolean recycled;
+
+	/* Counts up each time a tile is recycled, to order tiles with the same
+	 * top.
+	 */
+	guint64 serial;
+
 	/* Tile position. Just use left/top to calculate a hash. This is the
 	 * key for the hash table. Don't use region->valid in case the region
 	 * pointer is NULL.
@@ -132,7 +143,9 @@ typedef struct _VipsBlockCache {
 	GMutex lock;	   /* Lock everything here */
 	GCond new_tile;	   /* A new tile is ready */
 	GHashTable *tiles; /* Tiles, hashed by coordinates */
-	GQueue *recycle;   /* Queue of unreffed tiles to reuse */
+	GQueue *recycle;   /* Queue of unreffed tiles, next to reuse first */
+	GList *recent;	   /* Where we last added to or took from the queue */
+	guint64 serial;	   /* Serial for the next tile we recycle */
 } VipsBlockCache;
 
 typedef VipsConversionClass VipsBlockCacheClass;
@@ -178,6 +191,95 @@ vips_block_cache_dispose(GObject *gobject)
 	G_OBJECT_CLASS(vips_block_cache_parent_class)->dispose(gobject);
 }
 
+/* Should tile a be reused before tile b in sequential mode?
+ */
+static gboolean
+vips_tile_before(VipsTile *a, VipsTile *b)
+{
+	return a->pos.top < b->pos.top ||
+		(a->pos.top == b->pos.top &&
+			a->serial < b->serial);
+}
+
+/* Link a tile into the recycle queue. We always reuse the tile at the head.
+ */
+static void
+vips_tile_link(VipsTile *tile)
+{
+	VipsBlockCache *cache = tile->cache;
+	GQueue *recycle = cache->recycle;
+
+	GList *p;
+
+	g_assert(!tile->recycled);
+
+	/* For random access, tiles are reused in the order they were unreffed.
+	 * For sequential, the topmost tile is reused first, so we keep the queue
+	 * sorted by top, and by the order they were unreffed within that.
+	 *
+	 * Tiles are mostly unreffed from top to bottom. The first time, that's at
+	 * the end of the queue. If the image is read again, it's just after the
+	 * previous tile, so search from there.
+	 */
+	p = recycle->tail;
+	if (cache->access != VIPS_ACCESS_RANDOM &&
+		p &&
+		vips_tile_before(tile, (VipsTile *) p->data)) {
+		if (cache->recent)
+			p = cache->recent;
+
+		while (p &&
+			vips_tile_before(tile, (VipsTile *) p->data))
+			p = p->prev;
+		while (p &&
+			p->next &&
+			!vips_tile_before(tile, (VipsTile *) p->next->data))
+			p = p->next;
+	}
+
+	/* Add after p, or at the head if there's no p.
+	 */
+	if (p == recycle->tail)
+		g_queue_push_tail_link(recycle, &tile->link);
+	else if (!p)
+		g_queue_push_head_link(recycle, &tile->link);
+	else {
+		tile->link.prev = p;
+		tile->link.next = p->next;
+		p->next->prev = &tile->link;
+		p->next = &tile->link;
+		recycle->length += 1;
+	}
+
+	cache->recent = &tile->link;
+	tile->recycled = TRUE;
+}
+
+/* Add an unreffed tile to the recycle queue.
+ */
+static void
+vips_tile_recycle(VipsTile *tile)
+{
+	tile->serial = tile->cache->serial++;
+	vips_tile_link(tile);
+}
+
+/* Take a tile out of the recycle queue.
+ */
+static void
+vips_tile_unrecycle(VipsTile *tile)
+{
+	VipsBlockCache *cache = tile->cache;
+
+	g_assert(tile->recycled);
+
+	if (cache->recent == &tile->link)
+		cache->recent = tile->link.prev ? tile->link.prev : tile->link.next;
+
+	g_queue_unlink(cache->recycle, &tile->link);
+	tile->recycled = FALSE;
+}
+
 static int
 vips_tile_move(VipsTile *tile, int x, int y)
 {
@@ -193,8 +295,17 @@ vips_tile_move(VipsTile *tile, int x, int y)
 
 	g_hash_table_insert(tile->cache->tiles, &tile->pos, tile);
 
-	if (vips_region_buffer(tile->region, &tile->pos))
+	if (vips_region_buffer(tile->region, &tile->pos)) {
+		/* We are still in the recycle queue, but our top has changed.
+		 * Keep the serial, so the order is the same for equal tops.
+		 */
+		if (tile->cache->access != VIPS_ACCESS_RANDOM) {
+			vips_tile_unrecycle(tile);
+			vips_tile_link(tile);
+		}
+
 		return -1;
+	}
 
 	/* No data yet, but someone must want it.
 	 */
@@ -214,13 +325,18 @@ vips_tile_new(VipsBlockCache *cache, int x, int y)
 	tile->cache = cache;
 	tile->state = VIPS_TILE_STATE_PEND;
 	tile->ref_count = 0;
+	tile->link.data = tile;
+	tile->link.next = NULL;
+	tile->link.prev = NULL;
+	tile->recycled = FALSE;
+	tile->serial = 0;
 	tile->region = NULL;
 	tile->pos.left = x;
 	tile->pos.top = y;
 	tile->pos.width = cache->tile_width;
 	tile->pos.height = cache->tile_height;
 	g_hash_table_insert(cache->tiles, &tile->pos, tile);
-	g_queue_push_tail(tile->cache->recycle, tile);
+	vips_tile_recycle(tile);
 
 	if (!(tile->region = vips_region_new(cache->in))) {
 		g_hash_table_remove(cache->tiles, &tile->pos);
@@ -250,30 +366,6 @@ vips_tile_search(VipsBlockCache *cache, int x, int y)
 	pos.width = cache->tile_width;
 	pos.height = cache->tile_height;
 	tile = (VipsTile *) g_hash_table_lookup(cache->tiles, &pos);
-
-	return tile;
-}
-
-static void
-vips_tile_find_is_topper(gpointer element, gpointer user_data)
-{
-	VipsTile *this = (VipsTile *) element;
-	VipsTile **best = (VipsTile **) user_data;
-
-	if (!*best ||
-		this->pos.top < (*best)->pos.top)
-		*best = this;
-}
-
-/* Search the recycle list for the topmost tile.
- */
-static VipsTile *
-vips_tile_find_topmost(GQueue *recycle)
-{
-	VipsTile *tile;
-
-	tile = NULL;
-	g_queue_foreach(recycle, vips_tile_find_is_topper, &tile);
 
 	return tile;
 }
@@ -309,15 +401,8 @@ vips_tile_find(VipsBlockCache *cache, int x, int y)
 	/* Reuse an old one, if there are any. We just peek the tile pointer,
 	 * it is removed from the recycle list later on _ref.
 	 */
-	if (cache->recycle) {
-		if (cache->access == VIPS_ACCESS_RANDOM)
-			tile = g_queue_peek_head(cache->recycle);
-		else
-			/* This is slower :( We have to search the recycle
-			 * queue.
-			 */
-			tile = vips_tile_find_topmost(cache->recycle);
-	}
+	if (cache->recycle)
+		tile = g_queue_peek_head(cache->recycle);
 
 	if (!tile) {
 		/* There are no tiles we can reuse -- we have to make another
@@ -463,16 +548,13 @@ vips_rect_equal(VipsRect *a, VipsRect *b)
 static void
 vips_tile_destroy(VipsTile *tile)
 {
-	VipsBlockCache *cache = tile->cache;
-
 	VIPS_DEBUG_MSG_RED("vips_tile_destroy: tile %d, %d (%p)\n",
 		tile->pos.left, tile->pos.top, tile);
 
 	/* 0 ref tiles should be on the recycle list.
 	 */
 	g_assert(tile->ref_count == 0);
-	g_assert(g_queue_find(tile->cache->recycle, tile));
-	g_queue_remove(cache->recycle, tile);
+	vips_tile_unrecycle(tile);
 
 	tile->cache = NULL;
 
@@ -499,6 +581,8 @@ vips_block_cache_init(VipsBlockCache *cache)
 		NULL,
 		(GDestroyNotify) vips_tile_destroy);
 	cache->recycle = g_queue_new();
+	cache->recent = NULL;
+	cache->serial = 0;
 }
 
 typedef struct _VipsTileCache {
@@ -517,14 +601,8 @@ vips_tile_unref(VipsTile *tile)
 
 	tile->ref_count -= 1;
 
-	if (tile->ref_count == 0) {
-		/* Place at the end of the recycle queue. We pop from the
-		 * front when selecting an unused tile for reuse.
-		 */
-		g_assert(!g_queue_find(tile->cache->recycle, tile));
-
-		g_queue_push_tail(tile->cache->recycle, tile);
-	}
+	if (tile->ref_count == 0)
+		vips_tile_recycle(tile);
 }
 
 static void
@@ -534,11 +612,8 @@ vips_tile_ref(VipsTile *tile)
 
 	g_assert(tile->ref_count > 0);
 
-	if (tile->ref_count == 1) {
-		g_assert(g_queue_find(tile->cache->recycle, tile));
-
-		g_queue_remove(tile->cache->recycle, tile);
-	}
+	if (tile->ref_count == 1)
+		vips_tile_unrecycle(tile);
 }
 
 static void
