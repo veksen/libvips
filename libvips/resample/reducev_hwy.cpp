@@ -65,11 +65,14 @@ using namespace hwy::HWY_NAMESPACE;
 
 using DI32 = ScalableTag<int32_t>;
 using DI16 = ScalableTag<int16_t>;
+using DU16 = ScalableTag<uint16_t>;
 using DU8 = ScalableTag<uint8_t>;
 constexpr DU8 du8;
 #if HWY_ARCH_RVV || (HWY_ARCH_ARM_A64 && HWY_TARGET <= HWY_SVE)
 constexpr Rebind<uint8_t, DI32> du8x32;
+constexpr Rebind<uint16_t, DI32> du16x32;
 #endif
+constexpr DU16 du16;
 constexpr DI16 di16;
 constexpr DI32 di32;
 
@@ -266,6 +269,151 @@ vips_reducev_uchar_hwy(VipsPel *pout, VipsPel *pin,
 #endif
 }
 
+HWY_ATTR void
+vips_reducev_ushort_hwy(VipsPel *pout, VipsPel *pin,
+	int32_t n, int32_t ne, int32_t lskip, const int16_t *HWY_RESTRICT k,
+	int32_t sum_k)
+{
+#if HWY_TARGET != HWY_SCALAR
+	const auto l1 = lskip / sizeof(uint16_t);
+
+#if !defined(HAVE_HWY_1_1_0) && \
+	(HWY_ARCH_RVV || (HWY_ARCH_ARM_A64 && HWY_TARGET <= HWY_SVE))
+	/* Ensure we do not cross 128-bit block boundaries on RVV/SVE.
+	 */
+	const int32_t N = 8;
+#else
+	HWY_LANES_CONSTEXPR int32_t N = Lanes(du16);
+#endif
+
+	/* There's no unsigned by signed 16-bit multiply-add, so we flip the top
+	 * bit of each pixel to get (pixel - 32768) as a signed value, and add
+	 * back 32768 * sum(k) at the end.
+	 */
+	const auto flip = Set(du16, 0x8000);
+	const auto zero = Zero(di16);
+	const auto initial = Set(di32,
+		(VIPS_INTERPOLATE_SCALE >> 1) + sum_k * 32768);
+
+	/* Main loop: unrolled. We load whole vectors, and they can be longer than
+	 * `N`, see above.
+	 */
+	const int32_t last = ne - (int32_t) Lanes(du16);
+
+	int32_t x = 0;
+	for (; x <= last; x += N) {
+		auto *HWY_RESTRICT p = (uint16_t *) pin + x;
+		auto *HWY_RESTRICT q = (uint16_t *) pout + x;
+
+#if HWY_ARCH_X86 || HWY_ARCH_WASM || HWY_TARGET == HWY_EMU128
+		/* Initialize the sum with the addition on x86 and Wasm,
+		 * avoids an extra add instruction. Should be safe given
+		 * that only one accumulator is used.
+		 */
+		auto sum0 = initial;
+		auto sum2 = initial;
+#else
+		auto sum0 = Zero(di32);
+		auto sum2 = Zero(di32);
+#endif
+		auto sum1 = Zero(di32); /* unused on x86 and Wasm */
+		auto sum3 = Zero(di32); /* unused on x86 and Wasm */
+
+		int32_t i = 0;
+		for (; i + 2 <= n; i += 2) {
+			/* Load two coefficients at once.
+			 */
+			auto mmk = BitCast(di16, Set(di32, *(int32_t *) &k[i]));
+
+			auto top = BitCast(di16, Xor(LoadU(du16, p), flip)); /* top line */
+			p += l1;
+			auto bottom = BitCast(di16, Xor(LoadU(du16, p), flip)); /* bottom line */
+			p += l1;
+
+			auto pix = InterleaveLower(di16, top, bottom);
+
+			sum0 = ReorderWidenMulAccumulate(di32, pix, mmk, sum0,
+				/* byref */ sum1);
+
+			pix = InterleaveUpper(di16, top, bottom);
+
+			sum2 = ReorderWidenMulAccumulate(di32, pix, mmk, sum2,
+				/* byref */ sum3);
+		}
+		for (; i < n; ++i) {
+			auto mmk = Set(di16, k[i]);
+
+			auto top = BitCast(di16, Xor(LoadU(du16, p), flip));
+			p += l1;
+
+			auto pix = InterleaveLower(di16, top, zero);
+
+			sum0 = ReorderWidenMulAccumulate(di32, pix, mmk, sum0,
+				/* byref */ sum1);
+
+			pix = InterleaveUpper(di16, top, zero);
+
+			sum2 = ReorderWidenMulAccumulate(di32, pix, mmk, sum2,
+				/* byref */ sum3);
+		}
+
+		sum0 = RearrangeToOddPlusEven(sum0, sum1);
+		sum2 = RearrangeToOddPlusEven(sum2, sum3);
+
+#if !(HWY_ARCH_X86 || HWY_ARCH_WASM || HWY_TARGET == HWY_EMU128)
+		sum0 = Add(sum0, initial);
+		sum2 = Add(sum2, initial);
+#endif
+
+		/* The final 32->16 conversion.
+		 */
+		sum0 = ShiftRight<VIPS_INTERPOLATE_SHIFT>(sum0);
+		sum2 = ShiftRight<VIPS_INTERPOLATE_SHIFT>(sum2);
+
+#if HWY_ARCH_RVV || (HWY_ARCH_ARM_A64 && HWY_TARGET <= HWY_SVE)
+		/* RVV/SVE defines demotion as writing to the upper or lower half
+		 * of each lane, rather than compacting them within a vector.
+		 */
+		auto demoted0 = DemoteTo(du16x32, sum0);
+		auto demoted1 = DemoteTo(du16x32, sum2);
+
+		StoreU(demoted0, du16x32, q + 0 * N / 2);
+		StoreU(demoted1, du16x32, q + 1 * N / 2);
+#else
+#if HWY_TARGET == HWY_WASM_EMU256
+		/* The interleaves work within 128-bit blocks, but this target
+		 * demotes in plain order.
+		 */
+		auto demoted = ReorderDemote2To(du16,
+			ConcatLowerLower(di32, sum2, sum0),
+			ConcatUpperUpper(di32, sum2, sum0));
+#else
+		auto demoted = ReorderDemote2To(du16, sum0, sum2);
+#endif
+
+		StoreU(demoted, du16, q);
+#endif
+	}
+
+	/* `ne` was not a multiple of the vector length `N`;
+	 * proceed one by one.
+	 */
+	for (; x < ne; ++x) {
+		auto *HWY_RESTRICT p = (uint16_t *) pin + x;
+		auto *HWY_RESTRICT q = (uint16_t *) pout + x;
+
+		int32_t sum = VIPS_INTERPOLATE_SCALE >> 1;
+
+		for (int32_t i = 0; i < n; ++i) {
+			sum += *p * k[i];
+			p += l1;
+		}
+
+		*q = VIPS_CLIP(0, sum >> VIPS_INTERPOLATE_SHIFT, USHRT_MAX);
+	}
+#endif
+}
+
 #undef InterleaveLower
 #undef InterleaveUpper
 
@@ -273,6 +421,7 @@ vips_reducev_uchar_hwy(VipsPel *pout, VipsPel *pin,
 
 #if HWY_ONCE
 HWY_EXPORT(vips_reducev_uchar_hwy);
+HWY_EXPORT(vips_reducev_ushort_hwy);
 
 void
 vips_reducev_uchar_hwy(VipsPel *pout, VipsPel *pin,
@@ -280,6 +429,15 @@ vips_reducev_uchar_hwy(VipsPel *pout, VipsPel *pin,
 {
 	/* clang-format off */
 	HWY_DYNAMIC_DISPATCH(vips_reducev_uchar_hwy)(pout, pin, n, ne, lskip, k);
+	/* clang-format on */
+}
+
+void
+vips_reducev_ushort_hwy(VipsPel *pout, VipsPel *pin,
+	int n, int ne, int lskip, const short *restrict k, int sum_k)
+{
+	/* clang-format off */
+	HWY_DYNAMIC_DISPATCH(vips_reducev_ushort_hwy)(pout, pin, n, ne, lskip, k, sum_k);
 	/* clang-format on */
 }
 #endif /*HWY_ONCE*/

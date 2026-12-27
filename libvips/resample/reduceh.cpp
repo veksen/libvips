@@ -93,6 +93,10 @@ typedef struct _VipsReduceh {
 	short *matrixs[VIPS_TRANSFORM_SCALE + 1];
 	double *matrixf[VIPS_TRANSFORM_SCALE + 1];
 
+	/* The sum of each of the short matrices.
+	 */
+	int sums[VIPS_TRANSFORM_SCALE + 1];
+
 	/* Deprecated.
 	 */
 	gboolean centre;
@@ -390,6 +394,48 @@ vips_reduceh_uchar_vector_gen(VipsRegion *out_region, void *seq,
 
 	return 0;
 }
+
+static int
+vips_reduceh_ushort_vector_gen(VipsRegion *out_region, void *seq,
+	void *a, void *b, gboolean *stop)
+{
+	VipsImage *in = (VipsImage *) a;
+	VipsReduceh *reduceh = (VipsReduceh *) b;
+	const int ps = VIPS_IMAGE_SIZEOF_PEL(in);
+	VipsRegion *ir = (VipsRegion *) seq;
+	VipsRect *r = &out_region->valid;
+
+	VipsRect s;
+
+#ifdef DEBUG
+	printf("vips_reduceh_ushort_vector_gen: generating %d x %d at %d x %d\n",
+		r->width, r->height, r->left, r->top);
+#endif /*DEBUG*/
+
+	s.left = r->left * reduceh->residual_hshrink - reduceh->hoffset;
+	s.top = r->top;
+	s.width = r->width * reduceh->residual_hshrink + reduceh->n_point;
+	s.height = r->height;
+	if (vips_region_prepare(ir, &s))
+		return -1;
+
+	VIPS_GATE_START("vips_reduceh_ushort_vector_gen: work");
+
+	vips_reduceh_ushort_hwy(
+		VIPS_REGION_ADDR(out_region, r->left, r->top),
+		VIPS_REGION_ADDR(ir, ir->valid.left, r->top) - ir->valid.left * ps,
+		reduceh->n_point, r->width, r->height, in->Bands,
+		VIPS_REGION_LSKIP(out_region), VIPS_REGION_LSKIP(ir),
+		reduceh->matrixs, reduceh->sums,
+		(r->left + 0.5) * reduceh->residual_hshrink - 0.5 - reduceh->hoffset,
+		reduceh->residual_hshrink);
+
+	VIPS_GATE_STOP("vips_reduceh_ushort_vector_gen: work");
+
+	VIPS_COUNT_PIXELS(out_region, "vips_reduceh_ushort_vector_gen");
+
+	return 0;
+}
 #endif /*HAVE_HWY*/
 
 static int
@@ -483,8 +529,11 @@ vips_reduceh_build(VipsObject *object)
 	for (int x = 0; x < VIPS_TRANSFORM_SCALE + 1; x++) {
 		reduceh->matrixf[x] =
 			VIPS_ARRAY(object, reduceh->n_point, double);
+		/* The ushort vector path reads this in blocks of up to eight, pad
+		 * with zeros.
+		 */
 		reduceh->matrixs[x] =
-			VIPS_ARRAY(object, reduceh->n_point, short);
+			VIPS_ARRAY(object, reduceh->n_point + 7, short);
 		if (!reduceh->matrixf[x] ||
 			!reduceh->matrixs[x])
 			return -1;
@@ -493,9 +542,14 @@ vips_reduceh_build(VipsObject *object)
 			reduceh->n_point, reduceh->residual_hshrink,
 			(float) x / VIPS_TRANSFORM_SCALE);
 
-		for (int i = 0; i < reduceh->n_point; i++)
+		reduceh->sums[x] = 0;
+		for (int i = 0; i < reduceh->n_point; i++) {
 			reduceh->matrixs[x][i] = (short) (reduceh->matrixf[x][i] *
 				VIPS_INTERPOLATE_SCALE);
+			reduceh->sums[x] += reduceh->matrixs[x][i];
+		}
+		for (int i = 0; i < 7; i++)
+			reduceh->matrixs[x][reduceh->n_point + i] = 0;
 #ifdef DEBUG
 		printf("vips_reduceh_build: mask %d\n    ", x);
 		for (int i = 0; i < reduceh->n_point; i++)
@@ -520,13 +574,20 @@ vips_reduceh_build(VipsObject *object)
 		return -1;
 	in = t[2];
 
-	/* For uchar input, try to make a vector path.
+	/* For uchar and ushort input, try to make a vector path.
 	 */
 #ifdef HAVE_HWY
 	if (in->BandFmt == VIPS_FORMAT_UCHAR &&
 		(in->Bands == 4 || in->Bands == 3) &&
 		vips_vector_isenabled()) {
 		generate = vips_reduceh_uchar_vector_gen;
+		g_info("reduceh: using vector path");
+	}
+	else if (in->BandFmt == VIPS_FORMAT_USHORT &&
+		in->Bands <= 4 &&
+		in->Bands * reduceh->n_point >= 8 &&
+		vips_vector_isenabled()) {
+		generate = vips_reduceh_ushort_vector_gen;
 		g_info("reduceh: using vector path");
 	}
 	else

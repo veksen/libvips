@@ -238,10 +238,190 @@ vips_reduceh_uchar_hwy(VipsPel *pout, VipsPel *pin,
 #endif
 }
 
+#if HWY_TARGET != HWY_SCALAR
+
+/* The ushort path keeps one line in each 128-bit block, so it can do two lines
+ * at once with 256-bit vectors.
+ */
+#undef USHORT_LINES
+#if HWY_ARCH_X86 && HWY_TARGET <= HWY_AVX2
+#define USHORT_LINES (2)
+#else
+#define USHORT_LINES (1)
+#endif
+
+constexpr FixedTag<int32_t, 4 * USHORT_LINES> dl32;
+constexpr FixedTag<int16_t, 8 * USHORT_LINES> dl16;
+constexpr FixedTag<uint8_t, 16 * USHORT_LINES> dl8;
+
+using VL16 = Vec<decltype(dl16)>;
+
+/* Load eight elements from each line and shuffle.
+ *
+ * There's no unsigned by signed 16-bit multiply-add, so flip the top bit to get
+ * (element - 32768) as a signed value.
+ */
+static HWY_ATTR HWY_INLINE VL16
+vips_reduceh_ushort_load(const int16_t *p, int32_t lskip, VL16 shuf)
+{
+	constexpr FixedTag<int16_t, 8> dblock;
+
+#if USHORT_LINES == 2
+	auto source = Combine(dl16,
+		LoadU(dblock, p + lskip), LoadU(dblock, p));
+#else
+	auto source = LoadU(dblock, p);
+#endif
+
+	return TableLookupBytesOr0(Xor(source, Set(dl16, INT16_MIN)), shuf);
+}
+
+#endif /*HWY_TARGET != HWY_SCALAR*/
+
+HWY_ATTR void
+vips_reduceh_ushort_hwy(VipsPel *pout, VipsPel *pin,
+	int32_t n, int32_t width, int32_t height, int32_t bands,
+	int32_t qskip, int32_t pskip,
+	int16_t *HWY_RESTRICT cs[VIPS_TRANSFORM_SCALE + 1],
+	const int32_t *HWY_RESTRICT sum_cs, double X, double hshrink)
+{
+#if HWY_TARGET != HWY_SCALAR
+	constexpr Rebind<uint16_t, decltype(dl32)> dout;
+	constexpr Rebind<uint16_t, FixedTag<int32_t, 4>> dpel;
+
+	/* We apply the mask in blocks of eight elements, so 8, 4, 2 or 2 points for
+	 * 1, 2, 3 or 4 bands. The last block may be only partly used: we load it so
+	 * that it ends with the last point and never read past the mask.
+	 */
+	const int32_t stride = bands == 3 ? 4 : bands;
+	const int32_t points = 8 / stride;
+	const int32_t last = (n - 1) / points * points;
+	const int32_t last_skew = last * bands - (n * bands - 8);
+
+	/* Shuffles to put pairs of points from the same band next to each other.
+	 * Elements of the last block that aren't in the mask become zero.
+	 */
+	HWY_ALIGN uint8_t tbl[16];
+	HWY_ALIGN uint8_t tbl_last[16];
+	HWY_ALIGN uint8_t tbl_mask[16];
+	for (int32_t i = 0; i < 16; ++i) {
+		const int32_t band = i / 4 % stride;
+		const int32_t point = i / 4 / stride * 2 + i / 2 % 2;
+		const int32_t e = point * bands + band;
+		const int32_t e_last = e + last_skew;
+
+		tbl[i] = e * 2 + i % 2;
+		tbl_last[i] = e_last < 8 ? e_last * 2 + i % 2 : 0x80;
+		tbl_mask[i] = point * 2 + i % 2;
+	}
+	const auto shuf = BitCast(dl16, LoadDup128(dl8, tbl));
+	const auto shuf_last = BitCast(dl16, LoadDup128(dl8, tbl_last));
+	const auto shuf_mask = BitCast(dl16, LoadDup128(dl8, tbl_mask));
+
+	const int32_t pl = pskip / (int32_t) sizeof(uint16_t);
+	const int32_t ql = qskip / (int32_t) sizeof(uint16_t);
+
+	/* Every line has the same masks and positions, so we work down the lines
+	 * for each output pel.
+	 */
+	for (int32_t x = 0; x < width; ++x) {
+		const int ix = (int) X;
+		const int sx = X * VIPS_TRANSFORM_SCALE * 2;
+		const int six = sx & (VIPS_TRANSFORM_SCALE * 2 - 1);
+		const int tx = (six + 1) >> 1;
+		const int16_t *k = cs[tx];
+
+		/* Undo the flip, and round.
+		 */
+		const auto offset = Set(dl32,
+			sum_cs[tx] * 32768 + (VIPS_INTERPOLATE_SCALE >> 1));
+
+		auto *p0 = (int16_t *) pin + (int64_t) ix * bands;
+		auto *q = (uint16_t *) pout + (int64_t) x * bands;
+
+		for (int32_t y = 0; y < height; y += USHORT_LINES) {
+			/* If there's no second line, do this one twice.
+			 */
+			const bool pair = USHORT_LINES == 2 && y + 1 < height;
+			const int32_t p_next = pair ? pl : 0;
+			const int32_t q_next = pair ? ql : 0;
+
+			auto *p = p0;
+
+			auto sum0 = Zero(dl32);
+			auto sum1 = Zero(dl32); /* unused on x86 and Wasm */
+
+			/* The masks are padded with zeros, so we can load whole blocks.
+			 */
+			int32_t i = 0;
+			for (; i < last; i += points) {
+				auto mmk = stride == 4
+					? BitCast(dl16, Set(dl32, *(int32_t *) &k[i]))
+					: TableLookupBytes(LoadDup128(dl16, &k[i]), shuf_mask);
+
+				auto pix = vips_reduceh_ushort_load(p, p_next, shuf);
+				p += points * bands;
+
+				sum0 = ReorderWidenMulAccumulate(dl32, pix, mmk, sum0,
+					/* byref */ sum1);
+			}
+
+			auto mmk = TableLookupBytes(LoadDup128(dl16, &k[i]), shuf_mask);
+
+			auto pix = vips_reduceh_ushort_load(p - last_skew, p_next, shuf_last);
+
+			sum0 = ReorderWidenMulAccumulate(dl32, pix, mmk, sum0,
+				/* byref */ sum1);
+
+			sum0 = RearrangeToOddPlusEven(sum0, sum1);
+
+			/* One and two band images have several sums for each band.
+			 */
+			if (bands <= 2)
+				sum0 = Add(sum0, Shuffle1032(sum0));
+			if (bands == 1)
+				sum0 = Add(sum0, Shuffle2301(sum0));
+
+			/* The final 32->16 conversion.
+			 */
+			sum0 = ShiftRight<VIPS_INTERPOLATE_SHIFT>(Add(sum0, offset));
+
+			auto demoted = DemoteTo(dout, sum0);
+
+			if ((width - x) * bands >= 4) {
+#if USHORT_LINES == 2
+				StoreU(LowerHalf(dpel, demoted), dpel, q);
+				StoreU(UpperHalf(dpel, demoted), dpel, q + q_next);
+#else
+				StoreU(demoted, dpel, q);
+#endif
+			}
+			else {
+				/* Don't write past the end of the line.
+				 */
+				HWY_ALIGN uint16_t t[4 * USHORT_LINES];
+
+				Store(demoted, dout, t);
+				for (int32_t z = 0; z < bands; ++z) {
+					q[z] = t[z];
+					q[z + q_next] = t[z + 4 * (USHORT_LINES - 1)];
+				}
+			}
+
+			p0 += pl * USHORT_LINES;
+			q += ql * USHORT_LINES;
+		}
+
+		X += hshrink;
+	}
+#endif
+}
+
 } /*namespace HWY_NAMESPACE*/
 
 #if HWY_ONCE
 HWY_EXPORT(vips_reduceh_uchar_hwy);
+HWY_EXPORT(vips_reduceh_ushort_hwy);
 
 void
 vips_reduceh_uchar_hwy(VipsPel *pout, VipsPel *pin,
@@ -252,6 +432,18 @@ vips_reduceh_uchar_hwy(VipsPel *pout, VipsPel *pin,
 	/* clang-format off */
 	HWY_DYNAMIC_DISPATCH(vips_reduceh_uchar_hwy)(pout, pin,
 		n, width, bands, cs, X, hshrink);
+	/* clang-format on */
+}
+
+void
+vips_reduceh_ushort_hwy(VipsPel *pout, VipsPel *pin,
+	int n, int width, int height, int bands, int qskip, int pskip,
+	short *restrict cs[VIPS_TRANSFORM_SCALE + 1],
+	const int *restrict sum_cs, double X, double hshrink)
+{
+	/* clang-format off */
+	HWY_DYNAMIC_DISPATCH(vips_reduceh_ushort_hwy)(pout, pin,
+		n, width, height, bands, qskip, pskip, cs, sum_cs, X, hshrink);
 	/* clang-format on */
 }
 #endif /*HWY_ONCE*/
